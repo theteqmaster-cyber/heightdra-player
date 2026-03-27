@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use std::io::{Cursor, Read};
-use std::process::{Child, Command, Stdio};
+use std::io::{Cursor, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use serde::{Serialize, Deserialize};
 use walkdir::WalkDir;
 use rodio::{Decoder, OutputStream, Sink};
@@ -40,11 +40,10 @@ enum ActivePlayer {
     // cvlc child process — for M4A and anything symphonia can't handle
     Vlc {
         child:      Child,
-        path:       String,     // needed for seek (restart with --start-time)
+        stdin:      ChildStdin,
         start_pos:  u64,
         started_at: Instant,
         paused_at:  Option<Instant>,
-        volume:     f32,
     },
 }
 
@@ -129,16 +128,15 @@ impl AppState {
 
                         // Fall back to cvlc
                         match spawn_vlc(&path, 0, current_volume) {
-                            Ok(child) => {
+                            Ok((child, stdin)) => {
                                 *pos_clone.lock().unwrap()     = 0;
                                 *playing_clone.lock().unwrap() = true;
                                 player = Some(ActivePlayer::Vlc {
                                     child,
-                                    path: path.clone(),
+                                    stdin,
                                     start_pos:  0,
                                     started_at: Instant::now(),
                                     paused_at:  None,
-                                    volume:     current_volume,
                                 });
                             }
                             Err(e) => {
@@ -160,16 +158,16 @@ impl AppState {
                                     *playing_clone.lock().unwrap() = false;
                                 }
                             }
-                            Some(ActivePlayer::Vlc { child, started_at, paused_at, .. }) => {
-                                let pid = child.id();
+                            Some(ActivePlayer::Vlc { stdin, started_at, paused_at, .. }) => {
+                                let _ = writeln!(stdin, "pause");
+                                let _ = stdin.flush();
+
                                 if paused_at.is_some() {
-                                    unsafe { libc::kill(pid as i32, libc::SIGCONT); }
                                     let elapsed = paused_at.unwrap().elapsed();
                                     *started_at = *started_at + elapsed;
                                     *paused_at  = None;
                                     *playing_clone.lock().unwrap() = true;
                                 } else {
-                                    unsafe { libc::kill(pid as i32, libc::SIGSTOP); }
                                     *paused_at = Some(Instant::now());
                                     *playing_clone.lock().unwrap() = false;
                                 }
@@ -183,8 +181,12 @@ impl AppState {
                         current_volume = v;
                         if let Some(ActivePlayer::Sink(s)) = player.as_ref() {
                             s.set_volume(v);
+                        } else if let Some(ActivePlayer::Vlc { stdin, .. }) = player.as_mut() {
+                            // VLC volume is 0-512, where 256 is 100%
+                            let vlc_vol = (v * 256.0) as i32;
+                            let _ = writeln!(stdin, "volume {}", vlc_vol);
+                            let _ = stdin.flush();
                         }
-                        // VLC volume can only be changed at spawn time; we accept this limitation
                     }
 
                     // ── Seek ──────────────────────────────────────────────────
@@ -197,30 +199,18 @@ impl AppState {
                                 }
                                 *pos_clone.lock().unwrap() = secs;
                             }
-                            Some(ActivePlayer::Vlc { child, path, start_pos, started_at, paused_at, volume }) => {
-                                // Kill old process and restart from the new position
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                let vol = *volume;
-                                let p = path.clone();
-                                let was_paused = paused_at.is_some();
-                                match spawn_vlc(&p, secs, vol) {
-                                    Ok(new_child) => {
-                                        *child      = new_child;
-                                        *start_pos  = secs;
-                                        *started_at = Instant::now();
-                                        *paused_at  = None;
-                                        *pos_clone.lock().unwrap() = secs;
-                                        *playing_clone.lock().unwrap() = true;
-                                        // Re-pause if it was paused before
-                                        if was_paused {
-                                            unsafe { libc::kill(child.id() as i32, libc::SIGSTOP); }
-                                            *paused_at = Some(Instant::now());
-                                            *playing_clone.lock().unwrap() = false;
-                                        }
-                                    }
-                                    Err(e) => eprintln!("cvlc seek restart failed: {}", e),
+                            Some(ActivePlayer::Vlc { stdin, start_pos, started_at, paused_at, .. }) => {
+                                let _ = writeln!(stdin, "seek {}", secs);
+                                let _ = stdin.flush();
+
+                                *start_pos  = secs;
+                                *started_at = Instant::now();
+                                if paused_at.is_some() {
+                                    // If we are paused, the new "started_at" should be now, 
+                                    // and we stay paused at now.
+                                    *paused_at = Some(Instant::now());
                                 }
+                                *pos_clone.lock().unwrap() = secs;
                             }
                             None => {}
                         }
@@ -270,20 +260,31 @@ impl AppState {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-fn spawn_vlc(path: &str, start_secs: u64, volume: f32) -> Result<Child, std::io::Error> {
-    Command::new("cvlc")
+fn spawn_vlc(path: &str, start_secs: u64, volume: f32) -> Result<(Child, ChildStdin), std::io::Error> {
+    // VLC volume is 0-512, where 256 is 100%
+    let vlc_vol = (volume * 256.0) as i32;
+
+    let mut child = Command::new("cvlc")
         .args([
             "--no-video",
             "--play-and-exit",
             "--intf", "dummy",
+            "--extraintf", "rc", // enable remote control via stdin
             &format!("--start-time={}", start_secs),
-            &format!("--gain={:.3}", volume),
             path,
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn()?;
+
+    let mut stdin = child.stdin.take().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "Failed to open stdin"))?;
+
+    // Set initial volume
+    let _ = writeln!(stdin, "volume {}", vlc_vol);
+    let _ = stdin.flush();
+
+    Ok((child, stdin))
 }
 
 fn stop_player(
@@ -322,22 +323,47 @@ fn scan_library(path: String) -> Vec<Track> {
             duration: None,
         };
 
+        // --- Robust Metadata Extraction ---
         if let Ok(probe) = Probe::open(p) {
-            if let Ok(tagged) = probe.read() {
-                track.duration = Some(tagged.properties().duration().as_secs());
-                for tag in tagged.tags() {
-                    if track.title.is_none()  { if let Some(v) = tag.title()  { track.title  = Some(v.to_string()); } }
-                    if track.artist.is_none() { if let Some(v) = tag.artist() { track.artist = Some(v.to_string()); } }
-                    if track.album.is_none()  { if let Some(v) = tag.album()  { track.album  = Some(v.to_string()); } }
+            match probe.read() {
+                Ok(tagged) => {
+                    track.duration = Some(tagged.properties().duration().as_secs());
+                    for tag in tagged.tags() {
+                        if track.title.is_none()  { if let Some(v) = tag.title()  { track.title  = Some(v.to_string()); } }
+                        if track.artist.is_none() { if let Some(v) = tag.artist() { track.artist = Some(v.to_string()); } }
+                        if track.album.is_none()  { if let Some(v) = tag.album()  { track.album  = Some(v.to_string()); } }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[SCAN] lofty read error for {}: {}. Trying ffprobe fallback...", p.display(), e);
+                    // Fallback: Use ffprobe if lofty fails (extremely robust for messy M4A)
+                    if let Some(d) = get_duration_ffprobe(p.to_str().unwrap_or("")) {
+                        track.duration = Some(d);
+                        eprintln!("[SCAN] ffprobe fallback success for {}: {}s", p.display(), d);
+                    }
                 }
             }
         }
+
         if track.title.is_none() {
             track.title = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
         }
         tracks.push(track);
     }
     tracks
+}
+
+#[tauri::command]
+fn scan_images(path: String) -> Vec<String> {
+    let mut images = Vec::new();
+    for entry in WalkDir::new(&path).into_iter().filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if !p.is_file() { continue; }
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") { continue; }
+        images.push(p.to_string_lossy().to_string());
+    }
+    images
 }
 
 // ... cover art logic removed as per user request ...
@@ -374,6 +400,26 @@ fn seek(state: tauri::State<'_, AppState>, seconds: u64) -> Result<(), String> {
     send(&state, AudioCmd::Seek(seconds))
 }
 
+fn get_duration_ffprobe(path: &str) -> Option<u64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            path,
+        ])
+        .output()
+        .ok()?;
+
+    if output.status.success() {
+        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Ok(f) = s.parse::<f64>() {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
 // ─── Entry ────────────────────────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -390,7 +436,8 @@ pub fn run() {
             set_volume,
             get_playback_position,
             get_is_playing,
-            seek
+            seek,
+            scan_images
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
